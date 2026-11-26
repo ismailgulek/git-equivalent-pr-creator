@@ -23,7 +23,8 @@ final class AppModel: ObservableObject {
     var targetBranches: [String] { localBranches + (showNonLocalTarget ? otherBranches : []) }
     var currentBranches: [String] { localBranches + (showNonLocalCurrent ? otherBranches : []) }
     var suggestedName: String { Self.equivalentBranch(currentBranch, targetBranch) }
-    var canCreate: Bool { !repository.isEmpty && !currentBranch.isEmpty && !targetBranch.isEmpty && !newBranchName.isEmpty && !targetBranches.contains("refs/heads/\(newBranchName)") && !localBranches.contains("refs/heads/\(newBranchName)") }
+    var taskIdentifier: String { Self.taskIdentifier(from: currentBranch) }
+    var canCreate: Bool { !repository.isEmpty && !currentBranch.isEmpty && !targetBranch.isEmpty && !taskIdentifier.isEmpty && !newBranchName.isEmpty && !targetBranches.contains("refs/heads/\(newBranchName)") && !localBranches.contains("refs/heads/\(newBranchName)") }
 
     func chooseRepository() {
         let panel = NSOpenPanel()
@@ -79,18 +80,55 @@ final class AppModel: ObservableObject {
         busy = true; isError = false
         let name = newBranchName.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = targetBranch
-        status = "Creating \(name)…"
+        let source = currentBranch
+        let taskID = taskIdentifier
+        status = "Finding commits starting with \(taskID)…"
         Task {
             defer { busy = false }
-            let result = await runGit(["branch", "--", name, currentBranch], at: repository)
-            guard result.status == 0 else {
-                status = result.error.isEmpty ? "Could not create the branch." : result.error
+            let history = await runGit(["log", "--reverse", "--no-merges", "--format=%H%x00%s%x00", "\(target)..\(source)"], at: repository)
+            guard history.status == 0 else {
+                status = history.error.isEmpty ? "Could not inspect commits between the selected branches." : history.error
                 isError = true; return
             }
+            let fields = history.output.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
+            var matchingCommits: [String] = []
+            var index = 0
+            while index + 1 < fields.count {
+                let oid = fields[index].trimmingCharacters(in: .whitespacesAndNewlines)
+                let subject = fields[index + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if subject.hasPrefix(taskID) { matchingCommits.append(oid) }
+                index += 2
+            }
+            guard !matchingCommits.isEmpty else {
+                status = "No commits beginning with \(taskID) were found on \(display(source)) that are not already in \(display(target)). No branch was created."
+                isError = true; return
+            }
+
+            let worktree = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("EquivalentPR-\(UUID().uuidString)").path
+            status = "Creating \(name) from \(display(target)) and applying \(matchingCommits.count) matching commit(s)…"
+            let created = await runGit(["worktree", "add", "-b", name, worktree, target], at: repository)
+            guard created.status == 0 else {
+                status = created.error.isEmpty ? "Could not create the branch from \(display(target))." : created.error
+                isError = true; return
+            }
+
+            for (commitIndex, oid) in matchingCommits.enumerated() {
+                let picked = await runGit(["cherry-pick", oid], at: worktree)
+                guard picked.status == 0 else {
+                    _ = await runGit(["cherry-pick", "--abort"], at: worktree)
+                    _ = await runGit(["worktree", "remove", "--force", worktree], at: repository)
+                    _ = await runGit(["branch", "-D", name], at: repository)
+                    let detail = picked.error.isEmpty ? picked.output : picked.error
+                    status = "Cherry-pick \(commitIndex + 1) of \(matchingCommits.count) failed. The partial branch was removed.\n\(detail)"
+                    isError = true; return
+                }
+            }
+            let removed = await runGit(["worktree", "remove", "--force", worktree], at: repository)
             createdBranch = name
             canPush = true
             if !localBranches.contains("refs/heads/\(name)") { localBranches.append("refs/heads/\(name)"); localBranches.sort() }
-            status = "Created \(name) from \(display(currentBranch)). The new branch is ready for a PR against \(display(target))."
+            status = "Created \(name) from \(display(target)) with \(matchingCommits.count) commit(s) starting with \(taskID). The new branch is ready for a PR."
+            if removed.status != 0 { status += " The temporary worktree could not be removed: \(removed.error)" }
             isError = false
         }
     }
@@ -143,6 +181,13 @@ final class AppModel: ObservableObject {
         else { targetTag = tokens.last ?? target }
         let clean = source.replacingOccurrences(of: #"_to_[^/]+$"#, with: "", options: .regularExpression)
         return "\(clean)_to_\(targetTag)"
+    }
+
+    static func taskIdentifier(from sourceRef: String) -> String {
+        guard let leaf = display(sourceRef).split(separator: "/").last else { return "" }
+        let component = String(leaf)
+        guard let range = component.range(of: #"[A-Za-z][A-Za-z0-9]*-[0-9]+"#, options: .regularExpression) else { return "" }
+        return String(component[range])
     }
 }
 
